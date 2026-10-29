@@ -100,14 +100,28 @@ class PondAnalysisService
     {
         $latest = SensorData::where('device_id', $device->device_id)->latest('timestamp')->first();
 
-        // Median 15 bacaan sah terakhir (~1 minit) supaya satu lonjakan tidak mencetuskan amaran palsu
-        $recent = $this->scopeValid(SensorData::where('device_id', $device->device_id))
+        $latestValid = $this->scopeValid(SensorData::where('device_id', $device->device_id))
             ->latest('timestamp')
-            ->take(15)
-            ->get();
+            ->first();
+
+        // Median bacaan sah dalam tetingkap pendek sebelum bacaan sah terakhir, supaya satu lonjakan
+        // tidak mencetuskan amaran palsu tanpa mencampurkan data lama dari sesi sebelumnya
+        $recent = collect();
+        if ($latestValid) {
+            $validAt = Carbon::parse($latestValid->timestamp);
+            $recent = $this->scopeValid(SensorData::where('device_id', $device->device_id))
+                ->where('timestamp', '>=', $validAt->copy()->subMinutes($this->cfg['current_window_minutes']))
+                ->latest('timestamp')
+                ->take(15)
+                ->get();
+        }
+
+        // Peranti masih menghantar tetapi semua bacaan baru rosak: jangan tunjuk nilai lama sebagai semasa
+        $faultySince = $latest && $latestValid
+            && Carbon::parse($latestValid->timestamp)->diffInSeconds(Carbon::parse($latest->timestamp)) > $this->cfg['freshness']['stale_seconds'];
 
         $current = null;
-        if ($recent->isNotEmpty()) {
+        if ($recent->isNotEmpty() && ! $faultySince) {
             $current = [];
             foreach (array_keys($this->cfg['parameters']) as $key) {
                 $current[$key] = $this->median($recent->pluck($key)->map(fn ($v) => (float) $v)->all());

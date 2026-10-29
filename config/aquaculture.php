@@ -49,9 +49,14 @@ return [
         'ph_level'    => [0.5, 14.0],
         'turbidity'   => [0.0, 3000.0],
     ],
+    // 3000 NTU = had atas firmware (voltan < 2.5V), biasanya sensor tidak bersambung/rosak.
     'sensor_fault_values' => [
         'temperature' => [-127.0, 85.0],
+        'turbidity'   => [3000.0],
     ],
+
+    // Bacaan semasa = median bacaan sah dalam tempoh ini sebelum bacaan sah terakhir
+    'current_window_minutes' => 10,
 
     // Status sambungan peranti (saat sejak bacaan terakhir)
     'freshness' => [
