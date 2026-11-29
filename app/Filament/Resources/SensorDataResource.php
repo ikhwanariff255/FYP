@@ -19,7 +19,9 @@ class SensorDataResource extends Resource
 
     protected static ?string $model = SensorData::class;
 
-    protected static ?string $navigationIcon = 'heroicon-o-chart-bar';
+    protected static ?string $navigationIcon = 'heroicon-o-table-cells';
+    protected static ?string $navigationGroup = 'Data & AI';
+    protected static ?int $navigationSort = 1;
     protected static ?string $navigationLabel = 'Sensor Data';
     protected static ?string $pluralModelLabel = 'Sensor Data';
 
@@ -32,16 +34,31 @@ class SensorDataResource extends Resource
                     ->required()
                     ->label('Pond Device'),
                 Forms\Components\TextInput::make('temperature')
-                    ->required()
+                    ->required(fn (string $operation) => $operation === 'create')
                     ->numeric()
+                    ->minValue(config('aquaculture.plausible.temperature.0'))
+                    ->maxValue(config('aquaculture.plausible.temperature.1'))
+                    ->notIn(config('aquaculture.sensor_fault_values.temperature', []))
+                    ->validationMessages(['not_in' => 'This is a sensor fault value, not a real reading.'])
+                    ->helperText('Allowed: ' . implode(' – ', config('aquaculture.plausible.temperature')))
                     ->label('Temperature (°C)'),
                 Forms\Components\TextInput::make('ph_level')
-                    ->required()
+                    ->required(fn (string $operation) => $operation === 'create')
                     ->numeric()
+                    ->minValue(config('aquaculture.plausible.ph_level.0'))
+                    ->maxValue(config('aquaculture.plausible.ph_level.1'))
+                    ->notIn(config('aquaculture.sensor_fault_values.ph_level', []))
+                    ->validationMessages(['not_in' => 'This is a sensor fault value, not a real reading.'])
+                    ->helperText('Allowed: ' . implode(' – ', config('aquaculture.plausible.ph_level')))
                     ->label('pH Level'),
                 Forms\Components\TextInput::make('turbidity')
-                    ->required()
+                    ->required(fn (string $operation) => $operation === 'create')
                     ->numeric()
+                    ->minValue(config('aquaculture.plausible.turbidity.0'))
+                    ->maxValue(config('aquaculture.plausible.turbidity.1'))
+                    ->notIn(config('aquaculture.sensor_fault_values.turbidity', []))
+                    ->validationMessages(['not_in' => 'This is a sensor fault value, not a real reading.'])
+                    ->helperText('Allowed: ' . implode(' – ', config('aquaculture.plausible.turbidity')))
                     ->label('Turbidity (NTU)'),
                 Forms\Components\DateTimePicker::make('timestamp')
                     ->required()
@@ -62,14 +79,17 @@ class SensorDataResource extends Resource
                     ->sortable()
                     ->label('Pond Name'),
                 Tables\Columns\TextColumn::make('temperature')
+                    ->placeholder('sensor fault')
                     ->numeric(decimalPlaces: 2)
                     ->sortable()
                     ->label('Temp (°C)'),
                 Tables\Columns\TextColumn::make('ph_level')
+                    ->placeholder('sensor fault')
                     ->numeric(decimalPlaces: 2)
                     ->sortable()
                     ->label('pH'),
                 Tables\Columns\TextColumn::make('turbidity')
+                    ->placeholder('sensor fault')
                     ->numeric(decimalPlaces: 2)
                     ->sortable()
                     ->label('Turbidity'),

@@ -25,12 +25,23 @@ class AdminPanelProvider extends PanelProvider
             ->path('admin')
             ->login()
             ->registration(\App\Filament\Pages\Auth\Register::class) // TAMBAH BARIS INI
+            // Profil: nama pengguna, e-mel, kata laluan dan Telegram (menu pengguna, kanan atas)
+            ->profile(\App\Filament\Pages\Auth\EditProfile::class, isSimple: false)
             ->colors([
                 'primary' => \Filament\Support\Colors\Color::Blue,
             ])
             ->brandName('Monitoring System')
             ->brandLogo(asset('images/fish-logo.svg')) // Pilihan: Letak logo ikan anda di public/images/
             ->brandLogoHeight('3rem')
+            // Susunan menu sisi: analisis kolam dahulu, kemudian pengurusan dan data mentah (pentadbir)
+            ->navigationGroups([
+                \Filament\Navigation\NavigationGroup::make('My Pond'),
+                \Filament\Navigation\NavigationGroup::make('Pond Analysis'),
+                \Filament\Navigation\NavigationGroup::make('Farm Management'),
+                \Filament\Navigation\NavigationGroup::make('Data & AI')->collapsed(),
+            ])
+            ->sidebarCollapsibleOnDesktop()
+            ->sidebarWidth('16rem')
             // Loceng notifikasi (amaran risiko & peranti luar talian); aktif selepas `php artisan migrate`
             ->databaseNotifications(fn () => \App\Services\PondAlertService::enabled())
             ->databaseNotificationsPolling('30s')
@@ -38,15 +49,6 @@ class AdminPanelProvider extends PanelProvider
             ->discoverPages(in: app_path('Filament/Pages'), for: 'App\\Filament\\Pages')
             ->pages([
                 \App\Filament\Pages\Dashboard::class,
-            ])
-            ->discoverWidgets(in: app_path('Filament/Widgets'), for: 'App\\Filament\\Widgets')
-            ->widgets([
-                // Susunan Dashboard: Kotak Ringkasan -> Analisis AI & Graf
-                // \App\Filament\Widgets\RiskAlertWidget::class,
-                \App\Filament\Widgets\SensorStatsOverview::class,
-                \App\Filament\Widgets\AiPredictionWidget::class,
-                \App\Filament\Widgets\GrowthForecastChart::class,
-                \App\Filament\Widgets\WaterParameterChart::class,
             ])
             ->middleware([
                 EncryptCookies::class,

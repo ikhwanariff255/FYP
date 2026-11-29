@@ -17,7 +17,9 @@ class AiAnalysisResource extends Resource
 
     protected static ?string $model = AiAnalysis::class;
 
-    protected static ?string $navigationIcon = 'heroicon-o-cpu-chip';
+    protected static ?string $navigationIcon = 'heroicon-o-sparkles';
+    protected static ?string $navigationGroup = 'Data & AI';
+    protected static ?int $navigationSort = 2;
     protected static ?string $navigationLabel = 'AI Analyses';
     protected static ?string $pluralModelLabel = 'AI Analyses';
 
@@ -58,8 +60,8 @@ class AiAnalysisResource extends Resource
                     ->searchable()
                     ->badge()
                     ->color(fn (string $state): string => match (strtolower($state)) {
-                        'danger', 'high' => 'danger',
-                        'warning', 'moderate' => 'warning',
+                        'critical', 'danger', 'high' => 'danger',
+                        'warning', 'moderate', 'at risk' => 'warning',
                         default => 'success',
                     })
                     ->label('Risk Status'),

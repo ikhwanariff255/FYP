@@ -17,6 +17,7 @@
         $topRisk = $waterRisks->first();
         $worst = $topRisk['severity'] ?? null;
         [$stateText, $stateTone, $stateIcon] = match (true) {
+            $snap['current'] === null && $a['faults'] => ['Sensor fault', 't-warning', '!'],
             $snap['current'] === null => ['No data', 't-gray', '—'],
             $worst === 'critical'     => ['Act now', 't-danger', '✕'],
             $worst === 'warning'      => ['Needs attention', 't-warning', '!'],
@@ -94,8 +95,8 @@
                 <div>
                     <div style="font-size: 1.35rem; font-weight: 800;" class="tone-text">{{ $stateText }}</div>
                     <div class="tg-tiny">
-                        @if ($snap['current'])
-                            {{ round($snap['current']['temperature'], 1) }} °C · pH {{ round($snap['current']['ph_level'], 2) }} · {{ round($snap['current']['turbidity']) }} NTU {{ $live ? '' : '(last known)' }}
+                        @if ($a['summary'])
+                            {{ $a['summary'] }} {{ $live ? '' : '(last known)' }}
                         @else
                             Waiting for the first reading
                         @endif
@@ -141,6 +142,9 @@
                         {{ $p['status'] === 'optimal' ? '✓' : '!' }} {{ $p['label'] }}
                     </span>
                 @endforeach
+                @foreach ($a['faults'] as $f)
+                    <span class="tg-badge tone-bg t-gray">✕ {{ $f['label'] }} sensor</span>
+                @endforeach
             </div>
             <span class="tg-more">Trends & 24 h timeline →</span>
         </a>
@@ -175,6 +179,8 @@
             <span class="tg-more">Action plans →</span>
         </a>
     </div>
+
+    @include('filament.pages.pond.partials.ai-check')
 @endif
 </div>
 </x-filament-panels::page>

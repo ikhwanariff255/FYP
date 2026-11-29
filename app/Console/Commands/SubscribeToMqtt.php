@@ -5,12 +5,8 @@ namespace App\Console\Commands;
 use Illuminate\Console\Command;
 use PhpMqtt\Client\ConnectionSettings;
 use PhpMqtt\Client\MqttClient;
-use App\Models\SensorData;
 use App\Models\PondDevice;
-use App\Models\AiAnalysis;
-use App\Services\PondAlertService;
-use Symfony\Component\Process\Process;
-use Carbon\Carbon;
+use App\Services\SensorIngestService;
 
 class SubscribeToMqtt extends Command
 {
@@ -62,72 +58,19 @@ class SubscribeToMqtt extends Command
                             return;
                         }
 
-                        // 2. Simpan Data Sensor Mentah
-                        $sensorData = SensorData::create([
-                            'device_id'   => $device->device_id ?? $device->id,
-                            'temperature' => $data['temperature'] ?? 0.0,
-                            'ph_level'    => $data['ph_level'] ?? 0.0,
-                            'turbidity'   => $data['turbidity'] ?? 0.0,
-                            'timestamp'   => now(),
-                        ]);
+                        // 2. Semak, simpan (nilai tidak logik jadi NULL), jalankan AI dan amaran
+                        $r = app(SensorIngestService::class)->ingest($device, $data);
+                        $id = $r['sensor']->getKey();
 
-                        // 3. Sediakan Maklumat untuk AI
-                        $initialWeight = (float) ($device->initial_weight ?? 5.0);
-                        $stockingDate  = $device->stocking_date ? Carbon::parse($device->stocking_date) : Carbon::now();
-                        $daysInCulture = max(1, $stockingDate->diffInDays(now()));
-
-                        // Path Python khusus untuk Linux Ubuntu VPS
-                        $pythonPath = 'python3';
-                        $scriptPath = base_path('predict.py');
-
-                        // 4. Hantar ke Python Predictor
-                        $process = new Process([
-                            $pythonPath,
-                            $scriptPath,
-                            (string) $data['temperature'],
-                            (string) $data['ph_level'],
-                            (string) $data['turbidity'],
-                            (string) $daysInCulture,
-                            (string) $initialWeight
-                        ]);
-
-                        $process->run();
-
-                        $aiOutput = '';
-                        if ($process->isSuccessful()) {
-                            $aiOutput = trim($process->getOutput());
-                        }
-
-                        $lines = explode("\n", $aiOutput);
-                        $cleanOutput = '';
-                        foreach ($lines as $line) {
-                            if (str_contains($line, '|')) {
-                                $cleanOutput = trim($line);
-                                break;
-                            }
-                        }
-
-                        $parts = explode('|', $cleanOutput);
-                        $riskStatus = !empty($parts[0]) && $parts[0] !== 'Error' ? trim($parts[0]) : 'Stable';
-                        $estimatedWeight = isset($parts[1]) ? floatval($parts[1]) : $initialWeight;
-
-                        // 5. Simpan Hasil Analisa AI
-                        AiAnalysis::create([
-                            'data_id'          => $sensorData->getKey(),
-                            'risk_status'      => $riskStatus,
-                            'estimated_weight' => $estimatedWeight,
-                            'days_in_culture'  => $daysInCulture,
-                            'created_at'       => now(),
-                            'updated_at'       => now(),
-                        ]);
-
-                        $this->info("SUCCESS: Sensor Data & AI Analysis saved! (data_id: {$sensorData->getKey()})");
-
-                        // 6. Amaran kepada penternak jika keadaan air berubah (tidak menghalang simpanan data)
-                        try {
-                            app(PondAlertService::class)->evaluate($device);
-                        } catch (\Throwable $e) {
-                            $this->error('ALERT ERROR: ' . $e->getMessage());
+                        if ($r['rejected']) {
+                            $why = collect($r['rejected'])->map(fn ($reason, $col) => "{$col}: {$reason}")->implode(', ');
+                            $this->warn("Rejected value(s) not saved: {$why}. AI skipped (data_id: {$id})");
+                        } elseif ($r['ai']) {
+                            $conf = $r['confidence'] !== null ? round($r['confidence'] * 100) . '%' : '-';
+                            $this->info("AI: {$r['ai']->risk_status} ({$conf}), {$r['ai']->estimated_weight} g (data_id: {$id})");
+                        } else {
+                            // Jangan simpan keputusan palsu; panel "AI check" akan tunjuk "Paused"
+                            $this->error("AI ERROR: {$r['ai_error']} (data_id: {$id})");
                         }
 
                     } catch (\Throwable $e) {

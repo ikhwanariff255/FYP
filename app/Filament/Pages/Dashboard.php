@@ -2,14 +2,19 @@
 
 namespace App\Filament\Pages;
 
-use Filament\Forms\Components\Select;
-use Filament\Forms\Form;
-use Filament\Pages\Dashboard\Concerns\HasFiltersForm;
 use App\Models\PondDevice;
+use App\Services\PondAnalysisService;
 
+/**
+ * Ringkasan semua kolam untuk pentadbir. Butiran setiap kolam di halaman Pond Analysis
+ * (sumber data yang sama: PondAnalysisService), supaya nombor sentiasa sepadan.
+ */
 class Dashboard extends \Filament\Pages\Dashboard
 {
-    use HasFiltersForm;
+    protected static string $view = 'filament.pages.dashboard';
+    protected static ?string $navigationIcon = 'heroicon-o-squares-2x2';
+    protected static ?string $navigationLabel = 'All Ponds';
+    protected static ?int $navigationSort = -1;
 
     // Penternak terus ke halaman "My Pond"; papan pemuka penuh untuk pentadbir sahaja
     public function mount(): void
@@ -24,16 +29,31 @@ class Dashboard extends \Filament\Pages\Dashboard
         return (bool) auth()->user()?->isAdmin();
     }
 
-    public function filtersForm(Form $form): Form
+    public function getTitle(): string
     {
-        return $form
-            ->schema([
-                Select::make('device_id')
-                    ->label('Select Pond')
-                    // Tukar 'device_id' kepada 'id' jika primary key jadual PondDevice kau ialah 'id'
-                    ->options(PondDevice::pluck('pond_name', 'device_id')) 
-                    ->default(fn () => PondDevice::first()?->device_id)
-                    ->live(), // Ini membolehkan widget berubah secara automatik bila kolam ditukar
-            ]);
+        return 'All Ponds';
+    }
+
+    public function getWidgets(): array
+    {
+        return [];
+    }
+
+    protected function getViewData(): array
+    {
+        $service = app(PondAnalysisService::class);
+
+        $rows = PondDevice::with('user')->orderBy('pond_name')->get()
+            ->map(fn (PondDevice $pond) => ['pond' => $pond, 'a' => $service->analyse($pond)]);
+
+        return [
+            'rows'   => $rows,
+            'counts' => [
+                'total'   => $rows->count(),
+                'online'  => $rows->filter(fn ($r) => $r['a']['snapshot']['connection'] === 'online')->count(),
+                'offline' => $rows->filter(fn ($r) => in_array($r['a']['snapshot']['connection'], ['offline', 'no-data']))->count(),
+                'action'  => $rows->filter(fn ($r) => collect($r['a']['risks'])->contains('severity', 'critical'))->count(),
+            ],
+        ];
     }
 }

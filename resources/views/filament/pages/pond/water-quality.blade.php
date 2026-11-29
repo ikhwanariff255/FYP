@@ -30,6 +30,17 @@
             </div>
         @endforeach
 
+        @foreach ($a['faults'] as $f)
+            <div class="tg-card t-gray">
+                <div class="tg-row">
+                    <span class="tg-label">{{ $f['label'] }}</span>
+                    <span class="tg-badge tone-bg t-warning">Sensor fault</span>
+                </div>
+                <div class="tg-big" style="margin-top: .4rem;">—<span class="tg-small"> {{ $f['unit'] }}</span></div>
+                <div class="tg-tiny" style="margin-top: .45rem;">Recent readings are physically impossible, so they are left out. Check the sensor wiring.</div>
+            </div>
+        @endforeach
+
         @if ($nh3)
             @php $nt = $nh3['level'] === 'high' ? 't-danger' : ($nh3['level'] === 'elevated' ? 't-warning' : 't-success'); @endphp
             <div class="tg-card {{ $nt }}">
@@ -98,6 +109,13 @@
                                 @endif
                             </td>
                             <td class="tg-tiny">{{ $p['ideal'] }} {{ $p['unit'] }}</td>
+                        </tr>
+                    @endforeach
+                    @foreach ($a['faults'] as $f)
+                        <tr>
+                            <td style="font-weight: 700;">{{ $f['label'] }}</td>
+                            <td colspan="5"><span class="tg-badge tone-bg t-warning">Sensor fault</span> <span class="tg-tiny">· no valid readings</span></td>
+                            <td class="tg-tiny">{{ $f['ideal'] }} {{ $f['unit'] }}</td>
                         </tr>
                     @endforeach
                 </tbody>

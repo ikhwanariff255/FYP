@@ -58,6 +58,17 @@ class TelegramService
         return 'https://t.me/' . $this->botUsername() . '?start=' . $user->telegram_link_token;
     }
 
+    /** Putuskan pautan Telegram akaun ini dan maklumkan chat tersebut. */
+    public function disconnect(User $user): void
+    {
+        $chatId = $user->telegram_chat_id;
+        $user->forceFill(['telegram_chat_id' => null, 'telegram_link_token' => null])->save();
+
+        if ($chatId) {
+            $this->send($chatId, '🔕 Alerts stopped for <b>' . e($user->username) . '</b>.');
+        }
+    }
+
     public function send(string $chatId, string $html, ?string $buttonText = null, ?string $buttonUrl = null): bool
     {
         if (! $this->enabled()) {

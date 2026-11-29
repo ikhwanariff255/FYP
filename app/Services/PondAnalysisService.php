@@ -33,12 +33,18 @@ class PondAnalysisService
         $hourly   = $this->hourlyBuckets($device, $now);
         $stats    = $this->stats24h($hourly);
 
+        $cur = $snapshot['current'] ?? [];
+
         $scores = [];
+        $faults = [];
         foreach ($this->cfg['parameters'] as $key => $p) {
-            if ($snapshot['current'] === null) {
-                break;
+            if (in_array($key, $snapshot['faulty'], true)) {
+                $faults[$key] = ['label' => $p['label'], 'unit' => $p['unit'], 'ideal' => $this->idealText($key)];
             }
-            $value = $snapshot['current'][$key];
+            if (! isset($cur[$key])) {
+                continue;
+            }
+            $value = $cur[$key];
             $score = $this->score($key, $value);
             $scores[$key] = [
                 'label'    => $p['label'],
@@ -50,14 +56,14 @@ class PondAnalysisService
                 'in_range' => $stats[$key]['in_range_pct'] ?? null,
                 'hours_out'=> $this->hoursOutOfRange($hourly, $key),
                 'stats'    => $stats[$key] ?? null,
-                'spark'    => array_values(array_map(fn ($b) => round($b[$key]['avg'], 2), $hourly)),
+                'spark'    => array_values(array_map(fn ($b) => round($b[$key]['avg'], 2), array_filter($hourly, fn ($b) => $b[$key]['n'] > 0))),
             ];
         }
 
-        $health  = $snapshot['current'] ? $this->healthIndex($scores, $stats) : null;
-        $ammonia = $snapshot['current'] ? $this->ammonia($snapshot['current']['temperature'], $snapshot['current']['ph_level']) : null;
+        $health  = $scores ? $this->healthIndex($scores, $stats) : null;
+        $ammonia = isset($cur['temperature'], $cur['ph_level']) ? $this->ammonia($cur['temperature'], $cur['ph_level']) : null;
         $growth  = $this->growth($device, $now);
-        $disease = $snapshot['current'] ? $this->diseaseRisk($snapshot['current'], $health['score'], $stats, $growth['current_weight']) : null;
+        $disease = isset($cur['temperature']) ? $this->diseaseRisk($cur, $health['score'], $stats, $growth['current_weight']) : null;
         $ml      = $this->latestMlAnalysis($device);
 
         $risks = $this->risks($snapshot, $scores, $stats, $hourly, $ammonia, $disease, $ml);
@@ -67,6 +73,8 @@ class PondAnalysisService
             'device'      => $device,
             'snapshot'    => $snapshot,
             'parameters'  => $scores,
+            'faults'      => $faults,
+            'summary'     => $this->readingsSummary($cur, $snapshot['faulty']),
             'health'      => $health,
             'hourly'      => $this->hourlyHealthStrip($hourly, $now),
             'ammonia'     => $ammonia,
@@ -76,6 +84,7 @@ class PondAnalysisService
             'risks'       => $risks,
             'ml'          => $ml,
             'insights'    => $this->insights($growth, $ml, $risks, $snapshot, $health),
+            'ai_check'    => $this->aiCheck($ml, $growth, $health, $risks, $snapshot),
         ];
     }
 
@@ -83,14 +92,202 @@ class PondAnalysisService
     // Data: bacaan semasa, baldi sejam, data harian
     // ─────────────────────────────────────────────────────────────
 
-    /** Tapis bacaan yang mustahil secara fizikal (kerosakan sensor). */
-    protected function scopeValid(Builder $q): Builder
+    /**
+     * Syarat SQL bagi bacaan yang mungkin secara fizikal untuk satu lajur.
+     * Nilai datang dari config sahaja (bukan input pengguna), jadi selamat dimasukkan terus.
+     */
+    protected function validSql(string $col): string
     {
-        foreach ($this->cfg['plausible'] as $col => [$lo, $hi]) {
-            $q->whereBetween($col, [$lo, $hi]);
+        [$lo, $hi] = $this->cfg['plausible'][$col];
+        $sql = "(`{$col}` BETWEEN " . (float) $lo . ' AND ' . (float) $hi;
+        if ($fault = $this->cfg['sensor_fault_values'][$col] ?? []) {
+            $sql .= " AND `{$col}` NOT IN (" . implode(', ', array_map('floatval', $fault)) . ')';
         }
-        foreach ($this->cfg['sensor_fault_values'] as $col => $values) {
-            $q->whereNotIn($col, $values);
+
+        return $sql . ')';
+    }
+
+    /** Contoh: "30.6 °C · pH 6.8 · Turbidity: sensor fault" */
+    protected function readingsSummary(array $current, array $faulty): ?string
+    {
+        $parts = [];
+        foreach ($this->cfg['parameters'] as $key => $p) {
+            if (isset($current[$key])) {
+                $parts[] = match ($key) {
+                    'temperature' => round($current[$key], 1) . ' °C',
+                    'ph_level'    => 'pH ' . round($current[$key], 2),
+                    default       => round($current[$key]) . ' ' . $p['unit'],
+                };
+            } elseif (in_array($key, $faulty, true)) {
+                $parts[] = $p['label'] . ': sensor fault';
+            }
+        }
+
+        return $parts ? implode(' · ', $parts) : null;
+    }
+
+    /** Parameter yang nilainya mustahil secara fizikal dalam satu bacaan, cth. ['turbidity']. */
+    public function invalidParameters(array $reading): array
+    {
+        $invalid = [];
+        foreach (array_keys($this->cfg['plausible']) as $col) {
+            if (! isset($reading[$col]) || ! is_numeric($reading[$col]) || ! $this->isPlausible($col, (float) $reading[$col])) {
+                $invalid[] = $col;
+            }
+        }
+
+        return $invalid;
+    }
+
+    /** Nilai ini mungkin secara fizikal bagi kolam tilapia dan bukan kod kerosakan sensor. */
+    public function isPlausible(string $col, float $v): bool
+    {
+        [$lo, $hi] = $this->cfg['plausible'][$col];
+
+        return is_finite($v) && $v >= $lo && $v <= $hi
+            && ! in_array($v, array_map('floatval', $this->cfg['sensor_fault_values'][$col] ?? []), true);
+    }
+
+    /**
+     * Semak satu bacaan baharu sebelum disimpan.
+     * Pulangkan ['values' => [lajur => float|null], 'rejected' => [lajur => sebab]].
+     * Nilai yang tidak logik (di luar julat, nilai kerosakan sensor, atau lonjakan mustahil) jadi null.
+     */
+    public function cleanReading(PondDevice $device, array $reading, ?Carbon $at = null): array
+    {
+        $at ??= now();
+        $values = [];
+        $rejected = [];
+
+        foreach (array_keys($this->cfg['plausible']) as $col) {
+            $raw = $reading[$col] ?? null;
+            if ($raw === null || $raw === '' || ! is_numeric($raw)) {
+                $values[$col] = null;
+                $rejected[$col] = 'missing';
+                continue;
+            }
+
+            $v = (float) $raw;
+            if (! $this->isPlausible($col, $v)) {
+                $values[$col] = null;
+                $rejected[$col] = 'impossible value ' . $v;
+                continue;
+            }
+
+            // Lonjakan: bandingkan dengan bacaan sah terakhir dalam beberapa minit lepas
+            $maxRate = $this->cfg['max_change_per_minute'][$col] ?? null;
+            if ($maxRate !== null) {
+                $prev = $this->scopeValid(SensorData::where('device_id', $device->device_id), [$col])
+                    ->where('timestamp', '<', $at)
+                    ->where('timestamp', '>=', $at->copy()->subMinutes($this->cfg['spike_window_minutes']))
+                    ->latest('timestamp')
+                    ->first(['timestamp', $col]);
+
+                if ($prev) {
+                    $minutes = max(1.0, Carbon::parse($prev->timestamp)->diffInSeconds($at) / 60);
+                    if (abs($v - (float) $prev->{$col}) > $maxRate * $minutes) {
+                        $values[$col] = null;
+                        $rejected[$col] = "sudden jump {$prev->{$col}} → {$v}";
+                        continue;
+                    }
+                }
+            }
+
+            $values[$col] = $v;
+        }
+
+        return ['values' => $values, 'rejected' => $rejected];
+    }
+
+    /**
+     * Ciri input untuk model Random Forest (ml/models), dikira sama seperti ml/tilapia_ml.py.
+     * $reading = bacaan sah baharu (temperature, ph_level, turbidity) yang sudah disimpan.
+     */
+    public function mlFeatures(PondDevice $device, array $reading, ?Carbon $now = null): array
+    {
+        $now ??= now();
+        $temp = (float) $reading['temperature'];
+        $ph   = (float) $reading['ph_level'];
+        $turb = (float) $reading['turbidity'];
+        $ids  = SensorData::where('device_id', $device->device_id);
+
+        // Perubahan suhu ~1 jam: bacaan semasa berbanding purata bacaan sah 50–70 minit lalu
+        $prevTemp = $this->scopeValid(clone $ids, ['temperature'])
+            ->whereBetween('timestamp', [$now->copy()->subMinutes(70), $now->copy()->subMinutes(50)])
+            ->avg('temperature');
+
+        // Julat pH 24 jam (termasuk bacaan semasa)
+        $ph24 = $this->scopeValid(clone $ids, ['ph_level'])
+            ->where('timestamp', '>=', $now->copy()->subDay())
+            ->selectRaw('MIN(ph_level) lo, MAX(ph_level) hi')
+            ->first();
+        $phSwing = $ph24 && $ph24->lo !== null ? max((float) $ph24->hi, $ph) - min((float) $ph24->lo, $ph) : 0.0;
+
+        // Sejarah harian sejak stok (hari tanpa data = 28 °C, air baik, seperti model pertumbuhan)
+        $g = $this->cfg['growth'];
+        $stocking = $device->stocking_date
+            ? Carbon::parse($device->stocking_date)->startOfDay()
+            : Carbon::parse((clone $ids)->min('timestamp') ?? $now)->startOfDay();
+        $days = max(1, min($g['max_projection_days'], $stocking->diffInDays($now->copy()->startOfDay()) + 1));
+
+        $daily = (clone $ids)
+            ->where('timestamp', '>=', $stocking)
+            ->whereRaw($this->validSql('temperature'))
+            ->selectRaw('DATE(`timestamp`) as d, AVG(temperature) t')
+            ->selectRaw("AVG(CASE WHEN {$this->validSql('ph_level')} THEN ph_level END) p")
+            ->selectRaw("AVG(CASE WHEN {$this->validSql('turbidity')} THEN turbidity END) u")
+            ->groupBy('d')
+            ->get()
+            ->keyBy('d');
+
+        $t = $p = $u = [];
+        for ($d = 0; $d < $days; $d++) {
+            $row = $daily->get($stocking->copy()->addDays($d)->toDateString());
+            $t[] = $row ? (float) $row->t : $g['default_temp'];
+            $p[] = $row && $row->p !== null ? (float) $row->p : 7.5;
+            $u[] = $row && $row->u !== null ? (float) $row->u : 15.0;
+        }
+
+        $inBand = function (array $values, string $key): float {
+            [$lo, $hi] = $this->cfg['parameters'][$key]['optimal'];
+
+            return count(array_filter($values, fn ($v) => $v >= $lo && $v <= $hi)) / count($values);
+        };
+        $mean7 = fn (array $v) => array_sum(array_slice($v, -7)) / count(array_slice($v, -7));
+
+        return [
+            'risk' => [
+                'temperature'    => $temp,
+                'ph_level'       => $ph,
+                'turbidity'      => $turb,
+                'temp_change_1h' => $prevTemp !== null ? round($temp - (float) $prevTemp, 2) : 0.0,
+                'ph_swing_24h'   => round($phSwing, 2),
+            ],
+            'growth' => [
+                'initial_weight'             => max(0.1, (float) ($device->initial_weight ?: 5.0)),
+                'days_in_culture'            => $days,
+                'cum_degree_days'            => round(array_sum($t), 2),
+                'mean_temp_7d'               => round($mean7($t), 2),
+                'mean_ph_7d'                 => round($mean7($p), 2),
+                'mean_turbidity_7d'          => round($mean7($u), 2),
+                'pct_days_temp_optimal'      => round($inBand($t, 'temperature'), 3),
+                'pct_days_ph_optimal'        => round($inBand($p, 'ph_level'), 3),
+                'pct_days_turbidity_optimal' => round($inBand($u, 'turbidity'), 3),
+            ],
+        ];
+    }
+
+    /** Keputusan model ML dianggap berisiko (label lama "At Risk" atau label baharu Warning/Critical). */
+    public static function isMlRisk(?string $status): bool
+    {
+        return in_array($status, ['At Risk', 'Warning', 'Critical'], true);
+    }
+
+    /** Tapis bacaan yang mustahil secara fizikal (kerosakan sensor) bagi lajur yang diberi. */
+    protected function scopeValid(Builder $q, ?array $cols = null): Builder
+    {
+        foreach ($cols ?? array_keys($this->cfg['plausible']) as $col) {
+            $q->whereRaw($this->validSql($col));
         }
 
         return $q;
@@ -100,32 +297,34 @@ class PondAnalysisService
     {
         $latest = SensorData::where('device_id', $device->device_id)->latest('timestamp')->first();
 
-        $latestValid = $this->scopeValid(SensorData::where('device_id', $device->device_id))
-            ->latest('timestamp')
-            ->first();
+        // Setiap parameter dinilai berasingan: sensor kekeruhan rosak tidak menyembunyikan suhu & pH
+        $current = [];
+        $faulty  = [];
+        foreach (array_keys($this->cfg['parameters']) as $key) {
+            $latestValid = $this->scopeValid(SensorData::where('device_id', $device->device_id), [$key])
+                ->latest('timestamp')
+                ->first();
 
-        // Median bacaan sah dalam tetingkap pendek sebelum bacaan sah terakhir, supaya satu lonjakan
-        // tidak mencetuskan amaran palsu tanpa mencampurkan data lama dari sesi sebelumnya
-        $recent = collect();
-        if ($latestValid) {
-            $validAt = Carbon::parse($latestValid->timestamp);
-            $recent = $this->scopeValid(SensorData::where('device_id', $device->device_id))
-                ->where('timestamp', '>=', $validAt->copy()->subMinutes($this->cfg['current_window_minutes']))
+            // Peranti masih menghantar tetapi semua bacaan baru parameter ini rosak: jangan tunjuk nilai lama
+            if ($latest && (! $latestValid
+                || Carbon::parse($latestValid->timestamp)->diffInSeconds(Carbon::parse($latest->timestamp)) > $this->cfg['fault_after_minutes'] * 60)) {
+                $faulty[] = $key;
+                continue;
+            }
+            if (! $latestValid) {
+                continue;
+            }
+
+            // Median bacaan sah dalam tetingkap pendek sebelum bacaan sah terakhir, supaya satu lonjakan
+            // tidak mencetuskan amaran palsu tanpa mencampurkan data lama dari sesi sebelumnya
+            $values = $this->scopeValid(SensorData::where('device_id', $device->device_id), [$key])
+                ->where('timestamp', '>=', Carbon::parse($latestValid->timestamp)->subMinutes($this->cfg['current_window_minutes']))
                 ->latest('timestamp')
                 ->take(15)
-                ->get();
-        }
-
-        // Peranti masih menghantar tetapi semua bacaan baru rosak: jangan tunjuk nilai lama sebagai semasa
-        $faultySince = $latest && $latestValid
-            && Carbon::parse($latestValid->timestamp)->diffInSeconds(Carbon::parse($latest->timestamp)) > $this->cfg['freshness']['stale_seconds'];
-
-        $current = null;
-        if ($recent->isNotEmpty() && ! $faultySince) {
-            $current = [];
-            foreach (array_keys($this->cfg['parameters']) as $key) {
-                $current[$key] = $this->median($recent->pluck($key)->map(fn ($v) => (float) $v)->all());
-            }
+                ->pluck($key)
+                ->map(fn ($v) => (float) $v)
+                ->all();
+            $current[$key] = $this->median($values);
         }
 
         $total24 = SensorData::where('device_id', $device->device_id)
@@ -139,7 +338,15 @@ class PondAnalysisService
         $fresh = $this->cfg['freshness'];
 
         return [
-            'current'        => $current,
+            'current'        => $current ?: null,
+            'faulty'         => $faulty,
+            // Nilai rosak tidak disimpan (NULL); tunjuk nilai mentah terakhir yang ditolak jika ada
+            'latest_values'  => $latest
+                ? array_map(fn ($v) => $v ?? '—', array_merge(
+                    $latest->only(array_keys($this->cfg['parameters'])),
+                    array_filter(SensorIngestService::lastRejected($device), fn ($v, $k) => $latest->{$k} === null, ARRAY_FILTER_USE_BOTH),
+                ))
+                : [],
             'latest_at'      => $latest ? Carbon::parse($latest->timestamp) : null,
             'age_seconds'    => $ageSeconds,
             'connection'     => $ageSeconds === null ? 'no-data'
@@ -156,28 +363,28 @@ class PondAnalysisService
     {
         $p = $this->cfg['parameters'];
 
-        $rows = $this->scopeValid(SensorData::where('device_id', $device->device_id))
-            ->where('timestamp', '>=', $now->copy()->subDay()->startOfHour())
-            ->selectRaw("DATE_FORMAT(`timestamp`, '%Y-%m-%d %H:00:00') as hour, COUNT(*) as n")
-            ->selectRaw('AVG(temperature) t_avg, MIN(temperature) t_min, MAX(temperature) t_max')
-            ->selectRaw('AVG(ph_level) p_avg, MIN(ph_level) p_min, MAX(ph_level) p_max')
-            ->selectRaw('AVG(turbidity) u_avg, MIN(turbidity) u_min, MAX(turbidity) u_max')
-            ->selectRaw('SUM(temperature BETWEEN ? AND ?) t_in', $p['temperature']['optimal'])
-            ->selectRaw('SUM(ph_level BETWEEN ? AND ?) p_in', $p['ph_level']['optimal'])
-            ->selectRaw('SUM(turbidity BETWEEN ? AND ?) u_in', $p['turbidity']['optimal'])
-            ->groupBy('hour')
-            ->orderBy('hour')
-            ->get();
-
         $map = ['temperature' => 't', 'ph_level' => 'p', 'turbidity' => 'u'];
 
+        // Bacaan rosak diabaikan bagi lajur itu sahaja (AVG/MIN/MAX abaikan NULL)
+        $q = SensorData::where('device_id', $device->device_id)
+            ->where('timestamp', '>=', $now->copy()->subDay()->startOfHour())
+            ->selectRaw("DATE_FORMAT(`timestamp`, '%Y-%m-%d %H:00:00') as hour");
+        foreach ($map as $col => $k) {
+            $v = "CASE WHEN {$this->validSql($col)} THEN `{$col}` END";
+            $q->selectRaw("SUM({$this->validSql($col)}) {$k}_n, AVG({$v}) {$k}_avg, MIN({$v}) {$k}_min, MAX({$v}) {$k}_max")
+              ->selectRaw("SUM({$v} BETWEEN ? AND ?) {$k}_in", $p[$col]['optimal']);
+        }
+        $rows = $q->groupBy('hour')->orderBy('hour')->get();
+
         return $rows->map(function ($r) use ($map) {
-            $bucket = ['hour' => $r->hour, 'n' => (int) $r->n];
+            $bucket = ['hour' => $r->hour];
             foreach ($map as $key => $k) {
+                $n = (int) $r->{"{$k}_n"};
                 $bucket[$key] = [
-                    'avg' => (float) $r->{"{$k}_avg"},
-                    'min' => (float) $r->{"{$k}_min"},
-                    'max' => (float) $r->{"{$k}_max"},
+                    'n'   => $n,
+                    'avg' => $n ? (float) $r->{"{$k}_avg"} : null,
+                    'min' => $n ? (float) $r->{"{$k}_min"} : null,
+                    'max' => $n ? (float) $r->{"{$k}_max"} : null,
                     'in'  => (int) $r->{"{$k}_in"},
                 ];
             }
@@ -189,22 +396,24 @@ class PondAnalysisService
     protected function stats24h(array $hourly): array
     {
         $stats = [];
-        $n = array_sum(array_column($hourly, 'n'));
-        if ($n === 0) {
-            return $stats;
-        }
 
         foreach (array_keys($this->cfg['parameters']) as $key) {
-            $weightedAvg = array_sum(array_map(fn ($b) => $b[$key]['avg'] * $b['n'], $hourly)) / $n;
-            $min = min(array_map(fn ($b) => $b[$key]['min'], $hourly));
-            $max = max(array_map(fn ($b) => $b[$key]['max'], $hourly));
+            $buckets = array_filter($hourly, fn ($b) => $b[$key]['n'] > 0);
+            $n = array_sum(array_map(fn ($b) => $b[$key]['n'], $buckets));
+            if ($n === 0) {
+                continue;
+            }
+
+            $weightedAvg = array_sum(array_map(fn ($b) => $b[$key]['avg'] * $b[$key]['n'], $buckets)) / $n;
+            $min = min(array_map(fn ($b) => $b[$key]['min'], $buckets));
+            $max = max(array_map(fn ($b) => $b[$key]['max'], $buckets));
 
             $stats[$key] = [
                 'avg'          => round($weightedAvg, 2),
                 'min'          => round($min, 2),
                 'max'          => round($max, 2),
                 'swing'        => round($max - $min, 2),
-                'in_range_pct' => (int) round(array_sum(array_map(fn ($b) => $b[$key]['in'], $hourly)) / $n * 100),
+                'in_range_pct' => (int) round(array_sum(array_map(fn ($b) => $b[$key]['in'], $buckets)) / $n * 100),
             ];
         }
 
@@ -216,7 +425,7 @@ class PondAnalysisService
     {
         $hours = 0;
         foreach (array_reverse($hourly) as $b) {
-            if ($b['n'] === 0 || $b[$key]['in'] / $b['n'] >= 0.5) {
+            if ($b[$key]['n'] === 0 || $b[$key]['in'] / $b[$key]['n'] >= 0.5) {
                 break;
             }
             $hours++;
@@ -274,12 +483,7 @@ class PondAnalysisService
      */
     protected function healthIndex(array $scores, array $stats): array
     {
-        $weighted = 0;
-        foreach ($scores as $key => $s) {
-            $weighted += $this->cfg['parameters'][$key]['weight'] * $s['score'];
-        }
-        $min = min(array_column($scores, 'score'));
-        $score = 0.6 * $weighted + 0.4 * $min;
+        $score = $this->combineScores(array_map(fn ($s) => $s['score'], $scores));
 
         $penalties = [];
         $st = $this->cfg['stability'];
@@ -302,6 +506,18 @@ class PondAnalysisService
         ];
     }
 
+    /** 60% purata berwajaran + 40% skor terendah, wajaran dinormalkan bagi parameter yang ada sahaja. */
+    protected function combineScores(array $scoresByKey): float
+    {
+        $totalWeight = array_sum(array_map(fn ($k) => $this->cfg['parameters'][$k]['weight'], array_keys($scoresByKey)));
+        $weighted = 0;
+        foreach ($scoresByKey as $key => $s) {
+            $weighted += $this->cfg['parameters'][$key]['weight'] * $s / max(0.0001, $totalWeight);
+        }
+
+        return 0.6 * $weighted + 0.4 * min($scoresByKey);
+    }
+
     /** Skor kesihatan bagi setiap jam (untuk jalur 24 jam). */
     protected function hourlyHealthStrip(array $hourly, Carbon $now): array
     {
@@ -312,22 +528,20 @@ class PondAnalysisService
             $hour = $now->copy()->subHours($i)->startOfHour();
             $b = $byHour->get($hour->format('Y-m-d H:00:00'));
 
-            $score = null;
-            if ($b) {
-                $s = [];
-                foreach ($this->cfg['parameters'] as $key => $p) {
+            $s = [];
+            foreach ($this->cfg['parameters'] as $key => $p) {
+                if ($b && $b[$key]['n'] > 0) {
                     $s[$key] = $this->score($key, $b[$key]['avg']);
                 }
-                $weighted = array_sum(array_map(fn ($k) => $this->cfg['parameters'][$k]['weight'] * $s[$k], array_keys($s)));
-                $score = (int) round(0.6 * $weighted + 0.4 * min($s));
             }
+            $score = $s ? (int) round($this->combineScores($s)) : null;
 
             $strip[] = [
                 'label' => $hour->format('H:00'),
                 'score' => $score,
-                'temp'  => $b ? round($b['temperature']['avg'], 1) : null,
-                'ph'    => $b ? round($b['ph_level']['avg'], 2) : null,
-                'turb'  => $b ? round($b['turbidity']['avg'], 1) : null,
+                'temp'  => isset($s['temperature']) ? round($b['temperature']['avg'], 1) : '—',
+                'ph'    => isset($s['ph_level']) ? round($b['ph_level']['avg'], 2) : '—',
+                'turb'  => isset($s['turbidity']) ? round($b['turbidity']['avg'], 1) : '—',
             ];
         }
 
@@ -378,7 +592,7 @@ class PondAnalysisService
             $factors[] = ['label' => "Water quality stress (health {$health}/100)", 'points' => $wq];
         }
 
-        if ($current['turbidity'] > $this->cfg['parameters']['turbidity']['optimal'][1]) {
+        if (isset($current['turbidity']) && $current['turbidity'] > $this->cfg['parameters']['turbidity']['optimal'][1]) {
             $score += 15;
             $factors[] = ['label' => 'High organic load / turbidity', 'points' => 15];
         }
@@ -427,9 +641,13 @@ class PondAnalysisService
     }
 
     /** Faktor kualiti air 0.5–1 daripada skor pH & kekeruhan. */
-    protected function waterQualityFactor(float $ph, float $turbidity): float
+    protected function waterQualityFactor(?float $ph, ?float $turbidity): float
     {
-        return 0.5 + 0.5 * min($this->score('ph_level', $ph), $this->score('turbidity', $turbidity)) / 100;
+        // Parameter tanpa bacaan sah hari itu dianggap neutral (skor 100)
+        $phScore   = $ph === null ? 100 : $this->score('ph_level', $ph);
+        $turbScore = $turbidity === null ? 100 : $this->score('turbidity', $turbidity);
+
+        return 0.5 + 0.5 * min($phScore, $turbScore) / 100;
     }
 
     protected function growth(PondDevice $device, Carbon $now): array
@@ -447,9 +665,12 @@ class PondAnalysisService
             : Carbon::parse(SensorData::where('device_id', $device->device_id)->min('timestamp') ?? $now)->startOfDay();
         $days = max(0, $stocking->diffInDays($now->copy()->startOfDay()));
 
-        $daily = $this->scopeValid(SensorData::where('device_id', $device->device_id))
+        $daily = SensorData::where('device_id', $device->device_id)
             ->where('timestamp', '>=', $stocking)
-            ->selectRaw('DATE(`timestamp`) as d, AVG(temperature) t, AVG(ph_level) p, AVG(turbidity) u')
+            ->whereRaw($this->validSql('temperature'))
+            ->selectRaw('DATE(`timestamp`) as d, AVG(temperature) t')
+            ->selectRaw("AVG(CASE WHEN {$this->validSql('ph_level')} THEN ph_level END) p")
+            ->selectRaw("AVG(CASE WHEN {$this->validSql('turbidity')} THEN turbidity END) u")
             ->groupBy('d')
             ->get()
             ->keyBy('d');
@@ -470,7 +691,7 @@ class PondAnalysisService
 
             if ($row) {
                 $t = (float) $row->t;
-                $fq = $this->waterQualityFactor((float) $row->p, (float) $row->u);
+                $fq = $this->waterQualityFactor($row->p === null ? null : (float) $row->p, $row->u === null ? null : (float) $row->u);
                 $sensorDays++;
             } else {
                 $t = $g['default_temp'];
@@ -603,21 +824,26 @@ class PondAnalysisService
             ];
         }
 
-        if ($snap['invalid_pct'] >= 5) {
+        if ($snap['faulty'] || $snap['invalid_pct'] >= 5) {
+            $names = implode(', ', array_map(fn ($k) => strtolower($p[$k]['label']), $snap['faulty']));
             $risks[] = [
                 'key'      => 'sensor-fault',
-                'title'    => 'Sensor fault readings',
-                'severity' => 'watch',
+                'title'    => $snap['faulty'] ? 'Sensor fault: ' . $names : 'Sensor fault readings',
+                'severity' => $snap['faulty'] ? 'warning' : 'watch',
                 'category' => 'System',
                 'current'  => $snap['invalid_24h'] . ' of ' . $snap['readings_24h'] . ' readings (' . $snap['invalid_pct'] . '%)',
                 'ideal'    => '< 5% invalid',
-                'evidence' => 'Physically impossible values were filtered out of this analysis.',
+                'evidence' => $snap['faulty']
+                    ? 'Latest reading: ' . implode(', ', array_map(fn ($k) => $p[$k]['label'] . ' ' . ($snap['latest_values'][$k] ?? '—') . ' ' . $p[$k]['unit'], $snap['faulty']))
+                        . '. This is physically impossible, so it is left out of the analysis.'
+                    : 'Physically impossible values were filtered out of this analysis.',
                 'impact'   => 'Faulty probes can hide real problems or raise false alarms.',
-                'actions'  => [
-                    'Check the DS18B20 wiring and 4.7 kΩ pull-up resistor (−127 °C means disconnected).',
-                    'Recalibrate the pH probe with pH 4.0 and 7.0 buffer solutions.',
-                    'Clean probe surfaces of algae and slime.',
-                ],
+                'actions'  => array_merge(
+                    in_array('turbidity', $snap['faulty'], true) ? ['Make sure the turbidity probe is fully underwater (out of water it reads 3000 NTU), clean and shaded, and powered from 5 V (VIN).'] : [],
+                    in_array('ph_level', $snap['faulty'], true) ? ['Check the pH probe is in the water and its BNC cable is connected (pH 14.0 or 0.0 means the probe is unplugged or the signal is out of range).'] : [],
+                    in_array('temperature', $snap['faulty'], true) ? ['Check the DS18B20 wiring and 4.7 kΩ pull-up resistor (−127 °C means disconnected).'] : [],
+                    ['Recalibrate the pH probe with pH 4.0 and 7.0 buffer solutions.', 'Clean probe surfaces of algae and slime.'],
+                ),
                 'feed'     => 1.0,
             ];
         }
@@ -637,8 +863,8 @@ class PondAnalysisService
             };
 
             // Suhu
-            $t = $scores['temperature'];
-            if ($t['value'] > $p['temperature']['optimal'][1]) {
+            $t = $scores['temperature'] ?? null;
+            if ($t && $t['value'] > $p['temperature']['optimal'][1]) {
                 $crit = $t['status'] === 'critical';
                 $risks[] = [
                     'key' => 'temp-high', 'title' => 'High water temperature', 'category' => 'Temperature',
@@ -654,7 +880,7 @@ class PondAnalysisService
                     ],
                     'feed' => $crit ? 0.5 : 0.7,
                 ];
-            } elseif ($t['value'] < $p['temperature']['optimal'][0]) {
+            } elseif ($t && $t['value'] < $p['temperature']['optimal'][0]) {
                 $crit = $t['status'] === 'critical';
                 $risks[] = [
                     'key' => 'temp-low', 'title' => 'Low water temperature', 'category' => 'Temperature',
@@ -672,8 +898,8 @@ class PondAnalysisService
             }
 
             // pH
-            $ph = $scores['ph_level'];
-            if ($ph['value'] < $p['ph_level']['optimal'][0]) {
+            $ph = $scores['ph_level'] ?? null;
+            if ($ph && $ph['value'] < $p['ph_level']['optimal'][0]) {
                 $crit = $ph['status'] === 'critical';
                 $risks[] = [
                     'key' => 'ph-low', 'title' => 'Acidic water (low pH)', 'category' => 'pH',
@@ -687,7 +913,7 @@ class PondAnalysisService
                     ],
                     'feed' => $crit ? 0.5 : 0.7,
                 ];
-            } elseif ($ph['value'] > $p['ph_level']['optimal'][1]) {
+            } elseif ($ph && $ph['value'] > $p['ph_level']['optimal'][1]) {
                 $crit = $ph['status'] === 'critical';
                 $risks[] = [
                     'key' => 'ph-high', 'title' => 'Alkaline water (high pH)', 'category' => 'pH',
@@ -705,8 +931,8 @@ class PondAnalysisService
             }
 
             // Kekeruhan
-            $u = $scores['turbidity'];
-            if ($u['value'] > $p['turbidity']['optimal'][1]) {
+            $u = $scores['turbidity'] ?? null;
+            if ($u && $u['value'] > $p['turbidity']['optimal'][1]) {
                 $crit = $u['status'] === 'critical';
                 $risks[] = [
                     'key' => 'turbidity', 'title' => 'Murky water (high turbidity)', 'category' => 'Turbidity',
@@ -714,6 +940,7 @@ class PondAnalysisService
                     'current' => "{$u['value']} NTU", 'ideal' => "{$u['ideal']} NTU", 'evidence' => $evidence('turbidity'),
                     'impact' => 'Suspended solids clog gills and signal excess organic waste, uneaten feed or a dense algae bloom, which bacteria thrive on.',
                     'actions' => [
+                        'Check the turbidity sensor first: probe fully underwater, clean and shaded. Then look at the water: if it is clear, the sensor needs cleaning or recalibration.',
                         'Siphon bottom sludge and uneaten feed.',
                         'Clean or backwash the filter media.',
                         'Exchange 20–30% of the water.',
@@ -724,7 +951,7 @@ class PondAnalysisService
             }
 
             // Perubahan suhu pantas: median semasa berbanding purata ~1–2 jam lalu
-            if (count($hourly) >= 2) {
+            if ($t && count($hourly) >= 2 && $hourly[count($hourly) - 2]['temperature']['n'] > 0) {
                 $prev = $hourly[count($hourly) - 2]['temperature']['avg'];
                 $delta = round($t['value'] - $prev, 1);
                 if (abs($delta) >= $this->cfg['stability']['temp_change_per_hour']) {
@@ -801,11 +1028,11 @@ class PondAnalysisService
 
         // Model ML sebagai pendapat kedua
         $ruleRisk = collect($risks)->contains(fn ($r) => in_array($r['severity'], ['critical', 'warning']) && $r['category'] !== 'System');
-        if ($ml && $ml['risk_status'] === 'At Risk' && ! $ruleRisk) {
+        if ($ml && self::isMlRisk($ml['risk_status']) && ! $ruleRisk) {
             $risks[] = [
                 'key' => 'ml', 'title' => 'ML model flagged a risk', 'category' => 'AI',
                 'severity' => 'watch',
-                'current' => 'Random Forest: At Risk', 'ideal' => 'Stable',
+                'current' => 'Random Forest: ' . $ml['risk_status'], 'ideal' => 'Optimal',
                 'evidence' => 'The rule-based checks did not find a parameter out of range, so this is a borderline combination.',
                 'impact' => 'The classifier learned that this combination of temperature, pH and turbidity often precedes problems.',
                 'actions' => [
@@ -872,6 +1099,39 @@ class PondAnalysisService
         ] : null;
     }
 
+    /**
+     * Random Forest sebagai semakan kedua: bandingkan dengan model pertumbuhan (berat utama)
+     * dan analisis berasaskan peraturan (risiko utama).
+     */
+    protected function aiCheck(?array $ml, array $growth, ?array $health, array $risks, array $snap): ?array
+    {
+        if (! $ml) {
+            return null;
+        }
+
+        $ruleRisk = collect($risks)->contains(fn ($r) => in_array($r['severity'], ['critical', 'warning']) && ! in_array($r['category'], ['System', 'AI']));
+        $ruleLevel = collect($risks)->contains(fn ($r) => $r['severity'] === 'critical' && ! in_array($r['category'], ['System', 'AI']))
+            ? 'Critical' : ($ruleRisk ? 'Warning' : 'Optimal');
+        $mlRisk   = self::isMlRisk($ml['risk_status']);
+        $diffPct = round(($ml['estimated_weight'] - $growth['current_weight']) / max(0.1, $growth['current_weight']) * 100, 1);
+
+        // AI tidak dijalankan pada bacaan rosak, jadi keputusannya mungkin ketinggalan
+        $paused = $snap['latest_at'] && $ml['at']
+            && $ml['at']->diffInSeconds($snap['latest_at']) > $this->cfg['freshness']['online_seconds'];
+
+        return [
+            'risk_status'   => $ml['risk_status'],
+            'rule_status'   => $ruleLevel,
+            'risk_agrees'   => $mlRisk === $ruleRisk,
+            'ml_weight'     => round($ml['estimated_weight'], 1),
+            'growth_weight' => $growth['current_weight'],
+            'weight_diff'   => $diffPct,
+            'weight_agrees' => abs($diffPct) <= $this->cfg['ai_weight_tolerance_pct'],
+            'at'            => $ml['at'],
+            'paused'        => $paused,
+        ];
+    }
+
     protected function insights(array $growth, ?array $ml, array $risks, array $snap, ?array $health): array
     {
         $out = [];
@@ -901,7 +1161,7 @@ class PondAnalysisService
         }
 
         if ($ml && $snap['current']) {
-            $mlRisk = $ml['risk_status'] === 'At Risk';
+            $mlRisk = self::isMlRisk($ml['risk_status']);
             $ruleRisk = $health && $health['score'] < 85;
             $out[] = [
                 'tone'  => $mlRisk === $ruleRisk ? 'success' : 'info',

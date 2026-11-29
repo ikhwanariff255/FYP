@@ -56,6 +56,12 @@ class User extends Authenticatable implements FilamentUser
                 ->when($this->device_id, fn ($q) => $q->orWhere('device_id', $this->device_id))));
     }
 
+    // Kolam yang dimiliki pengguna ini (pond_device.user_id)
+    public function ponds()
+    {
+        return $this->hasMany(PondDevice::class, 'user_id', 'user_id');
+    }
+
     // Hubungan ke PondDevice
     public function device()
     {

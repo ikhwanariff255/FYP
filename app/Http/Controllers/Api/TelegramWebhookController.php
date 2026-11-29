@@ -86,9 +86,8 @@ class TelegramWebhookController extends Controller
             };
 
             $line = "{$icon} <b>" . e($pond->pond_name) . "</b>: {$state}";
-            if ($snap['current']) {
-                $c = $snap['current'];
-                $line .= "\n    " . round($c['temperature'], 1) . ' °C · pH ' . round($c['ph_level'], 2) . ' · ' . round($c['turbidity']) . ' NTU · ' . $a['growth']['current_weight'] . ' g/fish';
+            if ($a['summary']) {
+                $line .= "\n    " . $a['summary'] . ' · ' . $a['growth']['current_weight'] . ' g/fish';
             }
             if (in_array($snap['connection'], ['offline', 'stale'])) {
                 $line .= "\n    ⚠ Device offline, last reading " . $snap['latest_at']->diffForHumans();

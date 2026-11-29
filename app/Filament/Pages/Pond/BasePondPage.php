@@ -157,12 +157,6 @@ abstract class BasePondPage extends Page
 
     public function disconnectTelegram(): void
     {
-        $user = auth()->user();
-        $chatId = $user->telegram_chat_id;
-        $user->forceFill(['telegram_chat_id' => null])->save();
-
-        if ($chatId) {
-            app(TelegramService::class)->send($chatId, '🔕 Alerts stopped for <b>' . e($user->username) . '</b>.');
-        }
+        app(TelegramService::class)->disconnect(auth()->user());
     }
 }

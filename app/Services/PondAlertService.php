@@ -58,6 +58,8 @@ class PondAlertService
         }
 
         $analysis = app(PondAnalysisService::class)->analyse($device);
+        $this->evaluateSensorFaults($device, $analysis);
+
         $waterRisks = collect($analysis['risks'])->where('category', '!=', 'System')->values();
         $top = $waterRisks->first();
 
@@ -97,6 +99,47 @@ class PondAlertService
             $this->send($device, Notification::make()
                 ->title("{$device->pond_name}: water back to normal")
                 ->body('All key parameters are within the ideal range again.')
+                ->success());
+        }
+    }
+
+    /** Sekali apabila sensor mula rosak (cth. probe kekeruhan keluar dari air), dan sekali apabila pulih. */
+    protected function evaluateSensorFaults(PondDevice $device, array $analysis): void
+    {
+        $faulty   = $analysis['snapshot']['faulty'];
+        $previous = Cache::get($this->key('faulty', $device), []);
+        Cache::forever($this->key('faulty', $device), $faulty);
+
+        $labels = fn (array $keys) => implode(', ', array_map(fn ($k) => strtolower(config("aquaculture.parameters.{$k}.label")), $keys));
+
+        // Probe longgar boleh berkelip rosak/pulih: setiap sensor paling banyak satu mesej rosak
+        // dan satu mesej pulih dalam tempoh bertenang
+        $throttle = fn (array $keys, string $type, int $minutes) => array_values(array_filter($keys, function ($k) use ($device, $type, $minutes) {
+            $key = $this->key("{$type}-{$k}", $device);
+            if (Cache::has($key)) {
+                return false;
+            }
+            Cache::put($key, true, now()->addMinutes($minutes));
+
+            return true;
+        }));
+
+        $new   = $throttle(array_diff($faulty, $previous), 'fault-sent', self::ESCALATION_COOLDOWN_MIN);
+        $fixed = $throttle(array_diff($previous, $faulty), 'fixed-sent', self::RECOVERY_COOLDOWN_MIN);
+
+        if ($new) {
+            $risk = collect($analysis['risks'])->firstWhere('key', 'sensor-fault');
+            $this->send($device, Notification::make()
+                ->title("{$device->pond_name}: " . $labels($new) . ' sensor fault')
+                ->body(($risk['evidence'] ?? '') . ' Do now: ' . ($risk['actions'][0] ?? 'Check the sensor.'))
+                ->warning()
+                ->icon('heroicon-o-wrench-screwdriver'), 'Open pond');
+        }
+
+        if ($fixed) {
+            $this->send($device, Notification::make()
+                ->title("{$device->pond_name}: " . $labels($fixed) . ' sensor working again')
+                ->body('Valid readings are arriving again.')
                 ->success());
         }
     }
@@ -155,5 +198,16 @@ class PondAlertService
     protected function key(string $type, PondDevice $device): string
     {
         return "pond-alert:{$type}:{$device->device_id}";
+    }
+
+    /** Status amaran terakhir sesuatu kolam (untuk lencana menu sisi): critical, warning, ok atau null. */
+    public static function levelFor(int $deviceId): ?string
+    {
+        return Cache::get("pond-alert:level:{$deviceId}");
+    }
+
+    public static function isOffline(int $deviceId): bool
+    {
+        return (bool) Cache::get("pond-alert:offline:{$deviceId}");
     }
 }

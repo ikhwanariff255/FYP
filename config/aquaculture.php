@@ -42,21 +42,41 @@ return [
         ],
     ],
 
-    // Bacaan di luar julat ini dianggap kerosakan sensor dan diabaikan.
-    // DS18B20 memulangkan -127 (terputus) atau 85 (reset kuasa).
+    // Bacaan di luar julat ini dianggap kerosakan sensor dan TIDAK disimpan (lajur itu jadi NULL).
+    // Julat ini ialah had yang masih logik bagi kolam tilapia (ikan tidak hidup di luar julat ini),
+    // bukan julat ideal. DS18B20 memulangkan -127 (terputus) atau 85 (reset kuasa).
     'plausible' => [
-        'temperature' => [5.0, 45.0],
-        'ph_level'    => [0.5, 14.0],
+        'temperature' => [10.0, 42.0],
+        'ph_level'    => [2.0, 12.0],
         'turbidity'   => [0.0, 3000.0],
     ],
+
+    // Lonjakan mustahil: perubahan lebih besar daripada ini seminit berbanding bacaan sah sebelumnya
+    // (dalam tempoh spike_window_minutes) dianggap gangguan sensor. Air kolam tidak berubah sepantas ini.
+    'max_change_per_minute' => [
+        'temperature' => 2.0,
+        'ph_level'    => 1.0,
+    ],
+    'spike_window_minutes' => 5,
+
+    // Arahan Python untuk predict.py (Linux: python3)
+    'python_bin' => env('PYTHON_BIN', 'python3'),
     // 3000 NTU = had atas firmware (voltan < 2.5V), biasanya sensor tidak bersambung/rosak.
+    // pH 0.0 / 14.0 = firmware memotong (constrain) voltan di luar julat, cth. probe tercabut (~0V -> 14.0).
     'sensor_fault_values' => [
         'temperature' => [-127.0, 85.0],
+        'ph_level'    => [0.0, 14.0],
         'turbidity'   => [3000.0],
     ],
 
     // Bacaan semasa = median bacaan sah dalam tempoh ini sebelum bacaan sah terakhir
     'current_window_minutes' => 10,
+
+    // Sensor dianggap rosak jika semua bacaannya tidak sah selama tempoh ini (~3 bacaan berturut-turut)
+    'fault_after_minutes' => 3,
+
+    // Berat Random Forest dianggap sepadan dengan model pertumbuhan jika beza dalam peratus ini
+    'ai_weight_tolerance_pct' => 15,
 
     // Status sambungan peranti (saat sejak bacaan terakhir)
     'freshness' => [

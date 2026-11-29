@@ -17,7 +17,9 @@ class PondDeviceResource extends Resource
 
     protected static ?string $model = PondDevice::class;
 
-    protected static ?string $navigationIcon = 'heroicon-o-cpu-chip';
+    protected static ?string $navigationIcon = 'heroicon-o-signal';
+    protected static ?string $navigationGroup = 'Farm Management';
+    protected static ?int $navigationSort = 1;
     protected static ?string $navigationLabel = 'Pond Devices';
     protected static ?string $pluralModelLabel = 'Pond Devices';
 

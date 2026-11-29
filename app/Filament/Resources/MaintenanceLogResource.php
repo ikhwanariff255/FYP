@@ -87,12 +87,12 @@ class MaintenanceLogResource extends Resource
     // Untuk penternak, log diletakkan dalam kumpulan "My Pond" (selepas Overview…Risks)
     public static function getNavigationGroup(): ?string
     {
-        return auth()->user()?->isAdmin() ? null : 'My Pond';
+        return auth()->user()?->isAdmin() ? 'Farm Management' : 'My Pond';
     }
 
     public static function getNavigationSort(): ?int
     {
-        return auth()->user()?->isAdmin() ? null : 5;
+        return auth()->user()?->isAdmin() ? 2 : 5;
     }
 
     // Penternak hanya nampak log untuk kolam miliknya
